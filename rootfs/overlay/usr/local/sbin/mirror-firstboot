@@ -4,7 +4,8 @@
 Extracts the vendor firmware from this unit's own Android partitions, applies
 mirror-config.txt from the boot partition, wipes that file, grows the root
 filesystem and reboots. Runs before networking. Stops and logs on any failure,
-so the next boot tries again. Log: mirror-firstboot.log on the boot partition.
+so the next boot tries again, except missing speaker tables, which only warn.
+Log: mirror-firstboot.log on the boot partition.
 
   mirror-firstboot --extract-only DIR   only extract firmware into DIR (read-only)
 """
@@ -41,11 +42,17 @@ NVRAM_ALIAS = ("brcm/brcmfmac43455-sdio.txt",
                "brcm/brcmfmac43455-sdio.lululemon,mirror-v1.1.txt")
 
 # Amp DSP tables are compiled into the vendor kernel. Found by their common start.
+# The vendor loader replays 0xcc0 bytes (add #2; cmp #0xcc0; b.ne), so 3264.
+# The hashes are the reference unit's: registers_tweeters (amp 0x2c) and
+# registers_woofers (amp 0x2f). Other units can carry their own tuning, so the
+# hashes are provenance, not an allowlist: see find_amp_tables().
 AMP_MAGIC = bytes.fromhex("00007f0003020111")
 AMP_SIZE = 3264
+AMP_TWEETERS = "tas5805m_dsp_tweeters.bin"
+AMP_WOOFERS = "tas5805m_dsp_woofers.bin"
 AMP_TABLES = {
-    "6a01cc299b284006": "tas5805m_dsp_tweeters.bin",
-    "510a1456d13e13d9": "tas5805m_dsp_woofers.bin",
+    "6a01cc299b284006": AMP_TWEETERS,
+    "510a1456d13e13d9": AMP_WOOFERS,
 }
 
 
@@ -114,27 +121,49 @@ def extract_vendor(dest):
         save(dest, alias, f.read())
 
 
-def extract_amps(dest):
-    with open(BOOT_A, "rb") as f:
-        data = f.read()
-    found = {}
+def find_amp_tables(data):
+    """Return {firmware name: table} from a vendor kernel image.
+
+    The reference unit's tables are matched by hash. A unit with different
+    tuning is accepted only in the vendor kernel's layout: exactly two tables,
+    registers_tweeters immediately followed by registers_woofers. Anything else
+    returns {} rather than risk sending a speaker the wrong program.
+    """
+    hits = []
     pos = data.find(AMP_MAGIC)
     while pos >= 0:
+        hits.append(pos)
+        pos = data.find(AMP_MAGIC, pos + 1)
+    found = {}
+    for pos in hits:
         table = data[pos:pos + AMP_SIZE]
         name = AMP_TABLES.get(hashlib.sha256(table).hexdigest()[:16])
         if name:
             found[name] = table
-        pos = data.find(AMP_MAGIC, pos + 1)
-    missing = set(AMP_TABLES.values()) - set(found)
-    if missing:
-        raise RuntimeError("amp tables not found in boot_a: " + ", ".join(sorted(missing)))
+    if len(found) == len(AMP_TABLES):
+        return found
+    if len(hits) == 2 and hits[1] - hits[0] == AMP_SIZE:
+        log("WARNING amp tables differ from the reference unit, using the vendor "
+            "layout (first = tweeters/0x2c, second = woofers/0x2f)")
+        return {AMP_TWEETERS: data[hits[0]:hits[0] + AMP_SIZE],
+                AMP_WOOFERS: data[hits[1]:hits[1] + AMP_SIZE]}
+    log("WARNING amp tables not recognised in boot_a (%d candidates at %s)"
+        % (len(hits), ", ".join(hex(p) for p in hits) or "none"))
+    return {}
+
+
+def extract_amps(dest):
+    """Save the amp tables. Returns False if they weren't found (no sound)."""
+    with open(BOOT_A, "rb") as f:
+        found = find_amp_tables(f.read())
     for name, table in found.items():
         save(dest, name, table)
+    return bool(found)
 
 
 def extract_firmware(dest):
     extract_vendor(dest)
-    extract_amps(dest)
+    return extract_amps(dest)
 
 
 def read_config(path):
@@ -186,8 +215,12 @@ def apply_config(config):
             f.write(key + "\n")
         run("chown", "-R", "mirror:mirror", "/home/mirror/.ssh")
         os.chmod("/home/mirror/.ssh/authorized_keys", 0o600)
-        with open("/etc/ssh/sshd_config.d/10-mirror.conf", "a") as f:
-            f.write("PasswordAuthentication no\n")
+        conf = "/etc/ssh/sshd_config.d/10-mirror.conf"
+        with open(conf) as f:
+            present = "PasswordAuthentication no" in f.read()
+        if not present:  # first_boot can run again after a failure
+            with open(conf, "a") as f:
+                f.write("PasswordAuthentication no\n")
     tz = config.get("TIMEZONE", "").strip()
     if tz and os.path.exists("/usr/share/zoneinfo/" + tz):
         if os.path.lexists("/etc/localtime"):
@@ -206,11 +239,16 @@ def wipe(path):
 
 def first_boot(boot):
     config_path = os.path.join(boot, CONFIG)
-    extract_firmware("/lib/firmware")
     if not os.path.exists(config_path):
         raise RuntimeError(CONFIG + " not found on the boot partition")
+    # Login, Wi-Fi and SSH first: a firmware problem must not lock the user out.
     apply_config(read_config(config_path))
     run("ssh-keygen", "-A")
+    if not extract_firmware("/lib/firmware"):
+        note = ("WARNING: speaker firmware not extracted; the system is reachable "
+                "but has no sound. Please report boot_a's amp tables on GitHub.\n")
+        with open(os.path.join(boot, "mirror-firstboot.log"), "a") as f:
+            f.write(note)
     root = run("findmnt", "-n", "-o", "SOURCE", "/").strip()
     run("resize2fs", root)
     subprocess.run(["sync"], check=True)
@@ -224,8 +262,7 @@ def first_boot(boot):
 
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--extract-only":
-        extract_firmware(sys.argv[2])
-        return 0
+        return 0 if extract_firmware(sys.argv[2]) else 1
     boot = "/run/mirror-boot"
     os.makedirs(boot, exist_ok=True)
     run("mount", "-L", BOOT_LABEL, boot)

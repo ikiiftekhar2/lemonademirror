@@ -521,7 +521,7 @@
 		/* B4 §8: enable GPIO4_IO16 active-high == PDN (active-low power-down).
 		 * tas5805m.c drives pdn logical 0 (physical high = ON) at probe. */
 		pdn-gpios = <&gpio4 16 GPIO_ACTIVE_HIGH>;
-		/* D4 fix: vendor DSP table (tweeters, sha 510a1456...) — plain
+		/* D4 fix: vendor DSP table (tweeters, sha 6a01cc29...) — plain
 		 * {reg,val} pairs + 0xfe delays; send_cfg default path handles. */
 		ti,dsp-config-name = "tweeters";
 	};
@@ -531,7 +531,7 @@
 		reg = <0x2f>;
 		#sound-dai-cells = <0>;
 		pdn-gpios = <&gpio4 17 GPIO_ACTIVE_HIGH>;
-		/* D4 fix: vendor DSP table (woofers, sha 6a01cc29...) */
+		/* D4 fix: vendor DSP table (woofers, sha 510a1456...) */
 		ti,dsp-config-name = "woofers";
 	};
 };
